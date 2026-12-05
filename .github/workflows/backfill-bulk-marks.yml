@@ -1,0 +1,51 @@
+name: backfill-bulk-marks
+
+# 과거 월별 탭을 '전체 / 일괄 제외' 형식으로 소급 정리한다.
+# 먼저 dry_run=true 로 돌려 보고서(analyze_report)를 확인한 뒤 false 로 실제 반영한다.
+on:
+  workflow_dispatch:
+    inputs:
+      months:
+        description: '대상 월. 예: 202305- (끝을 비우면 이번 달까지), 202610, 202601-202606'
+        required: false
+        default: '202305-'
+      dry_run:
+        description: 'true=시트는 읽기만 하고 보고서만 만든다'
+        required: false
+        default: 'true'
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Prepare report dir
+        shell: bash
+        run: |
+          set -e
+          if [ -f analyze_report ]; then rm -f analyze_report; fi
+          mkdir -p analyze_report
+      - name: Backfill bulk-trade marks
+        env:
+          SHEET_ID: ${{ secrets.SHEET_ID }}
+          DRIVE_FOLDER_ID: ${{ secrets.DRIVE_FOLDER_ID }}
+          DRIVE_SUPPORTS_ALL_DRIVES: ${{ secrets.DRIVE_SUPPORTS_ALL_DRIVES }}
+          SA_JSON: ${{ secrets.GDRIVE_SA_JSON }}
+          BACKFILL_MONTHS: ${{ inputs.months }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: python scripts/backfill_bulk_marks.py
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bulk_backfill_report
+          path: analyze_report/
+          if-no-files-found: warn

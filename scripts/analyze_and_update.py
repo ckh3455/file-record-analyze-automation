@@ -19,6 +19,8 @@ from google.oauth2.service_account import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload
 
+import bulk_trades as bt
+
 
 # ===================== 설정 =====================
 LOG_DIR = Path("analyze_report")
@@ -59,6 +61,13 @@ NATION_REGIONS = [
     "충청북도", "충청남도", "전북특별자치도", "전라남도",
     "경상북도", "경상남도", "제주특별자치도"
 ]
+
+# NEW_RECORD_FORMAT=1 이면: 새 지역 명칭(강원특별자치도·전남광주통합특별시)으로 기록하고,
+# 일괄 직거래를 '전체 / 일괄 제외' 표시와 '일괄거래' 탭으로 분리 기록한다.
+# 과거 탭 소급 정리(backfill_bulk_marks.py)를 마친 뒤에 켠다.
+NEW_RECORD_FORMAT = str(os.environ.get("NEW_RECORD_FORMAT", "0")).strip().lower() in ("1", "true", "yes", "on")
+if NEW_RECORD_FORMAT:
+    NATION_REGIONS = list(bt.NATION_REGIONS)
 
 
 # ===================== 공통 =====================
@@ -427,6 +436,12 @@ def yymm_from_filename(fname: str) -> Tuple[int, int]:
 
 def month_sheet_titles(year: int, month: int) -> Dict[str, List[str]]:
     yy = year % 100
+    if NEW_RECORD_FORMAT:
+        # 연도 없는 '전국 12월' 같은 탭은 2023년 기록이므로 다른 해의 자료를 쓰지 않는다.
+        return {
+            "전국": [f"전국 {yy}년 {month}월", f"전국 {year}년 {month}월"],
+            "서울": [f"서울 {yy}년 {month}월", f"서울 {year}년 {month}월"],
+        }
     return {
         "전국": [
             f"전국 {yy}년 {month}월",
@@ -490,6 +505,10 @@ def ensure_month_ws(sh: gspread.Spreadsheet, level: str, year: int, month: int) 
         header[0] = "날짜"
 
     if header[:len(expected_header)] != expected_header:
+        if NEW_RECORD_FORMAT:
+            # 제목만 덮어쓰면 기존 행과 어긋난다. 소급 정리 전의 탭이면 기록하지 않고 알린다.
+            raise RuntimeError(
+                f"'{ws.title}' 탭의 제목 줄이 표준과 다릅니다. backfill_bulk_marks 로 먼저 정리하세요: {header[:20]}")
         ws_update(ws, [expected_header], f"A1:{a1_col(len(expected_header))}1")
         log(f"[ws] header repaired: {ws.title}")
     else:
@@ -529,7 +548,8 @@ def find_or_append_date_row(ws: gspread.Worksheet, target_label: str) -> int:
     return last_used + 1
 
 
-def write_month_sheet(ws: gspread.Worksheet, target_day: date, header: List[str], values_by_colname: Dict[str, int]):
+def write_month_sheet(ws: gspread.Worksheet, target_day: date, header: List[str], values_by_colname: Dict[str, int],
+                      bulk_by_colname: Optional[Dict[str, int]] = None):
     style = detect_date_style(ws)
     date_label = date_label_for_sheet(target_day, style=style)
     row_idx = find_or_append_date_row(ws, date_label)
@@ -551,6 +571,21 @@ def write_month_sheet(ws: gspread.Worksheet, target_day: date, header: List[str]
 
     values_batch_update(ws, payload)
     log(f"[ws] {ws.title} -> {date_label} row={row_idx} wrote_cells={len(payload)}")
+
+    if NEW_RECORD_FORMAT and bulk_by_colname is not None:
+        # 값은 전체 건수 숫자 그대로 두고, 일괄 직거래가 있는 칸만 '전체 / 일괄 제외'로 보이게 한다.
+        cells = []
+        for h in header[1:]:
+            name = str(h).strip()
+            total = int(values_by_colname.get(name, 0))
+            bulk = int(bulk_by_colname.get(name, 0))
+            cells.append(bt.number_format_cell(total - bulk if 0 < bulk <= total else None))
+        req = {"updateCells": {
+            "start": {"sheetId": ws.id, "rowIndex": row_idx - 1, "columnIndex": 1},
+            "rows": [{"values": cells}],
+            "fields": "userEnteredFormat.numberFormat",
+        }}
+        _retry(ws.spreadsheet.batch_update, {"requests": [req]})
 
 
 # ===================== 데이터 읽기/집계 =====================
@@ -579,6 +614,8 @@ def read_month_df(path: Path) -> pd.DataFrame:
     log(f"[excel] {path.name} -> picked '{picked}' candidates={sheet_names}")
 
     df = pd.read_excel(path, sheet_name=picked, dtype=str).fillna("")
+    if NEW_RECORD_FORMAT and "광역" in df.columns:
+        df["광역"] = df["광역"].map(bt.normalize_province)
     for c in ["계약년", "계약월", "계약일", "거래금액(만원)"]:
         if c in df.columns:
             df[c] = pd.to_numeric(df[c], errors="coerce")
@@ -796,6 +833,11 @@ def main():
     log(f"[input] months_to_process={[f'{yymm_from_filename(p.name)[0]%100:02d}/{yymm_from_filename(p.name)[1]:02d}' for p in xlsx_paths]}")
 
     month_results = []
+    ledger_old: Dict[str, dict] = {}
+    bulk_groups_all: List[dict] = []
+    if NEW_RECORD_FORMAT:
+        import month_tabs as mt
+        ledger_old = mt.read_ledger(sh, _retry)
 
     for p in xlsx_paths:
         year, month = yymm_from_filename(p.name)
@@ -818,17 +860,29 @@ def main():
             "est": est,
         })
 
+        bulk_nat = bulk_seoul = None
+        if NEW_RECORD_FORMAT:
+            groups = bt.detect_bulk_groups(df, f"{year}{month:02d}")
+            for g in groups:
+                old = ledger_old.get(g["키"])
+                g["구분"] = old["구분"] if old else bt.STATUS_EXCLUDE
+            bulk_groups_all.extend(groups)
+            active = bt.active_groups(groups)
+            bulk_nat = bt.bulk_totals_by_column(active, "전국")
+            bulk_seoul = bt.bulk_totals_by_column(active, "서울")
+            log(f"[bulk] {ym_label} groups={len(groups)} count={sum(g['건수'] for g in groups)}")
+
         ws_nat = ensure_month_ws(sh, "전국", year, month)
         header_nat = ["날짜"] + NATION_REGIONS
         values_nat = {k: int(counts.get(k, 0)) for k in NATION_REGIONS if k != "전국"}
         values_nat["전국"] = int(counts.get("전국", 0))
-        write_month_sheet(ws_nat, today, header_nat, values_nat)
+        write_month_sheet(ws_nat, today, header_nat, values_nat, bulk_nat)
 
         ws_seoul = ensure_month_ws(sh, "서울", year, month)
         header_seoul = ["날짜"] + SEOUL_REGIONS
         values_seoul = {k: int(counts.get(k, 0)) for k in SEOUL_REGIONS if k != "총합계"}
         values_seoul["총합계"] = int(counts.get("서울", 0))
-        write_month_sheet(ws_seoul, today, header_seoul, values_seoul)
+        write_month_sheet(ws_seoul, today, header_seoul, values_seoul, bulk_seoul)
 
     # 거래요약: 스크린샷 구조대로 세로 블록 갱신
     ws_sum = fuzzy_ws(sh, SUMMARY_SHEET_NAME)
@@ -861,6 +915,13 @@ def main():
             )
     else:
         log("[summary] skip: 거래요약 시트 없음")
+
+    if NEW_RECORD_FORMAT:
+        # '일괄거래' 탭: 이번에 훑은 달은 새로 계산한 묶음으로 바꾸고, 처음 잡힌 묶음은 오늘을 신고 반영일로 적는다.
+        yms_scanned = [f"{r['year']}{r['month']:02d}" for r in month_results]
+        merged = bt.merge_ledger(ledger_old, bulk_groups_all, yms_scanned, today)
+        n = mt.write_ledger(sh, merged, _retry)
+        log(f"[bulk] ledger rows={n}")
 
     log("[MAIN] done")
 

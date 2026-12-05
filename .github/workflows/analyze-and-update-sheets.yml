@@ -57,6 +57,7 @@ jobs:
         env:
           SHEET_ID: ${{ secrets.SHEET_ID }}
           SA_JSON: ${{ secrets.GDRIVE_SA_JSON }}
+          NEW_RECORD_FORMAT: ${{ vars.NEW_RECORD_FORMAT || '0' }}
         run: |
           python scripts/prepare_month_tabs.py
 
@@ -67,6 +68,8 @@ jobs:
           DRIVE_SUPPORTS_ALL_DRIVES: ${{ secrets.DRIVE_SUPPORTS_ALL_DRIVES }}
           SA_JSON: ${{ secrets.GDRIVE_SA_JSON }}
           ANALYZE_MONTHS: ${{ inputs.months }}
+          # 저장소 변수 NEW_RECORD_FORMAT=1 이면 '전체 / 일괄 제외' 형식과 새 지역 명칭으로 기록
+          NEW_RECORD_FORMAT: ${{ vars.NEW_RECORD_FORMAT || '0' }}
         run: |
           python scripts/analyze_and_update.py
 
