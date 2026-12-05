@@ -76,7 +76,7 @@ def process_level(td: mt.TabData, groups: List[dict], level: str, known_dates: D
     """탭 하나의 서식 요청을 만든다. known_dates 에 묶음별 신고 반영일을 채운다."""
     by_col: Dict[str, List[dict]] = {}
     for g in groups:
-        col = bt.column_for_group(g, level)
+        col = bt.column_for_group(g, level, td.cols.keys())
         if col:
             by_col.setdefault(col, []).append(g)
     total_name = "전국" if level == "전국" else "총합계"
@@ -162,19 +162,28 @@ def main() -> None:
         entry = {"ym": ym, "rows": int(len(df)), "bulk_groups": len(groups),
                  "bulk_count": int(sum(g["건수"] for g in groups)), "tabs": []}
 
-        # 서울 먼저(구 단위가 반영일을 더 정확히 잡는다)
+        tabs: Dict[str, mt.TabData] = {}
         for level in ("서울", "전국"):
             ws = mt.find_month_tab(sh, level, year, month)
             if ws is None:
                 entry["tabs"].append({"level": level, "tab": None, "note": "탭 없음"})
                 continue
-            td = (mt.read_seoul_tab if level == "서울" else mt.read_nation_tab)(ws, year, month, au._retry)
+            tabs[level] = (mt.read_seoul_tab if level == "서울" else mt.read_nation_tab)(ws, year, month, au._retry)
+        # 전국 탭에서 다른 해 자료가 덮어쓴 날짜를 찾았으면 서울 탭의 같은 날짜 행도 지운다
+        if "전국" in tabs and "서울" in tabs and tabs["전국"].foreign_dates:
+            mt.mark_foreign_rows(tabs["서울"], tabs["전국"].foreign_dates)
+        # 서울 먼저(구 단위가 반영일을 더 정확히 잡는다)
+        for level in ("서울", "전국"):
+            if level not in tabs:
+                continue
+            td = tabs[level]
+            ws = td.ws
             requests = process_level(td, active, level, known, year, month)
             info = {"level": level, "tab": ws.title, "data_rows": sum(1 for d in td.dates if d is not None),
                     "slash_cells": count_slash_cells(requests), "migrate": bool(td.changed), "notes": td.notes}
             if not DRY_RUN:
-                if level == "전국" and td.changed:
-                    info["rows_rewritten"] = mt.write_nation_tab(td, au._retry)
+                if td.changed:
+                    info["rows_rewritten"] = mt.write_tab_changes(td, au._retry)
                 if requests:
                     mt.apply_format_requests(sh, requests, au._retry)
             entry["tabs"].append(info)
