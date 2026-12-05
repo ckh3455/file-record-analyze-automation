@@ -120,10 +120,17 @@ def bulk_totals_by_column(groups: Iterable[dict], level: str) -> Dict[str, int]:
     return tot
 
 
-def column_for_group(g: dict, level: str) -> Optional[str]:
-    if level == "전국":
-        return g["광역"]
-    return g["구"] if g["광역"] == "서울특별시" else None
+GWANGJU_GU = {"동구", "서구", "남구", "북구", "광산구"}
+
+
+def column_for_group(g: dict, level: str, available: Optional[Iterable[str]] = None) -> Optional[str]:
+    """묶음이 들어가는 칸 이름. 예전 배열 탭(광주·전남이 따로 있는 탭)은 available 로 알려 주면 그 칸을 고른다."""
+    if level != "전국":
+        return g["구"] if g["광역"] == "서울특별시" else None
+    col = g["광역"]
+    if available is not None and col not in set(available) and col == "전남광주통합특별시":
+        return "광주광역시" if g["구"] in GWANGJU_GU else "전라남도"
+    return col
 
 
 # ---------------------------------------------------------------- 날짜
