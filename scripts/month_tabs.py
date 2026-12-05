@@ -211,8 +211,6 @@ def read_nation_tab(ws: gspread.Worksheet, year: int, month: int, retry: Callabl
                     hits.append(f"{a1_col(j + 1)}{r} {row[j][:40]}")
     except Exception:
         pass
-    legacy = bool(hits)
-
     orders = {"제목순서": block, "가나다순": ALPHA_ORDER, "예전명칭순": OLD_NAME_ORDER, "새순서": list(bt.NATION_REGIONS)}
     n_rows = max(len(fmt), len(raw))
     width = max(len(block), 18)
@@ -243,6 +241,9 @@ def read_nation_tab(ws: gspread.Worksheet, year: int, month: int, retry: Callabl
         stats[lab] += 1
         parsed.append((d, lab, mapped, vals))
 
+    # 예전 탭: 직접 넣은 수식이 있거나, 명칭 변경으로 빠진 칸(0으로만 적힌 행)이 없는 탭.
+    # 명칭 변경 뒤 워크플로우가 적어 온 탭(수식 없음 + 빠진 칸 있음)만 새 명칭·새 순서로 정리한다.
+    legacy = bool(hits) or stats["일부지역 미기록"] == 0
     if legacy:
         strict = {k: stats[k] for k in orders if orders[k]}
         best = max(strict, key=lambda k: (strict[k], k == "제목순서"))
